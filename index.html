@@ -55,7 +55,11 @@ canvas#game{display:block;width:100%;touch-action:none;cursor:pointer}
 .card h2{font-family:"Black Han Sans",sans-serif;font-weight:400;font-size:26px;margin:0 0 4px}
 .big{font-family:"Black Han Sans",sans-serif;font-size:56px;line-height:1;margin:8px 0 2px;font-variant-numeric:tabular-nums}
 .muted{color:var(--muted);font-size:13px;margin:0}
-ol.rank{list-style:none;margin:14px 0 0;padding:0;text-align:left;font-size:14px}
+ol.rank{list-style:none;margin:14px 0 0;padding:0;text-align:left;font-size:14px;max-height:min(38vh,320px);overflow-y:auto}
+.mybox{display:flex;gap:8px;margin-top:12px}
+.mybox div{flex:1;background:var(--mine);border-radius:10px;padding:8px 6px;line-height:1.2}
+.mybox b{display:block;font-family:"Black Han Sans",sans-serif;font-weight:400;font-size:22px;font-variant-numeric:tabular-nums}
+.mybox span{font-size:11px;color:var(--muted)}
 ol.rank li{display:grid;grid-template-columns:26px 1fr auto;gap:6px;padding:6px 8px;border-radius:6px;align-items:baseline}
 ol.rank li:nth-child(odd){background:color-mix(in srgb,var(--line) 35%,transparent)}
 ol.rank li.me{background:var(--mine)}
@@ -97,6 +101,10 @@ ol.rank .s{font-variant-numeric:tabular-nums}
     <div class="big" id="finalScore">0</div>
     <p class="muted" id="finalNote"></p>
     <ol class="rank" id="rankList"></ol>
+    <div class="mybox">
+      <div><b id="myRank">-</b><span>오늘 내 순위</span></div>
+      <div><b id="bestRank">-</b><span id="bestRankLabel">역대 최고 등수</span></div>
+    </div>
     <p id="rankStatus"></p>
     <button type="button" class="name" id="myName" title="닉네임 바꾸기"></button>
     <div class="btns">
@@ -494,23 +502,55 @@ const firebaseConfig = {
   }
   function todayCol(){ return fs.collection('sj_days').doc(DAY).collection('scores'); }
 
+  const TOP_N = 30;
+  function showBestRank(){
+    $('bestRank').textContent = saved.bestRank ? saved.bestRank + '위' : '-';
+    $('bestRankLabel').textContent = saved.bestRank && saved.bestRankDay
+      ? '역대 최고 등수 (' + saved.bestRankDay.slice(5).replace('-','/') + ')' : '역대 최고 등수';
+  }
+  // 나보다 점수 높은 사람 수 세기 (가능하면 개수만 받아서 사용량 절약)
+  async function countAbove(sc){
+    const q = todayCol().where('score','>',sc);
+    try{ if (typeof q.count === 'function'){ const r = await q.count().get(); return r.data().count; } }catch(e){}
+    const snap = await q.get(); return snap.size;
+  }
+  async function countAll(){
+    const q = todayCol();
+    try{ if (typeof q.count === 'function'){ const r = await q.count().get(); return r.data().count; } }catch(e){}
+    return null;
+  }
+
   async function loadRank(){
     const ol = $('rankList'); ol.textContent = '';
+    $('myRank').textContent = '-'; showBestRank();
     if (!fs){ $('rankStatus').textContent = '랭킹 서버에 연결할 수 없어요.'; return; }
     $('rankStatus').textContent = '랭킹 불러오는 중…';
     try{
-      const snap = await todayCol().orderBy('score','desc').limit(10).get();
-      let i = 0;
+      await submitBest();
+      const snap = await todayCol().orderBy('score','desc').limit(TOP_N).get();
+      let i = 0, myRank = 0;
       snap.forEach(d => {
         const v = d.data(); if (typeof v.score !== 'number') return;
         i++;
-        const li = document.createElement('li'); if (d.id === uid) li.className = 'me';
+        const li = document.createElement('li'); if (d.id === uid){ li.className = 'me'; myRank = i; }
         const a = document.createElement('span'); a.className = 'r'; a.textContent = i;
         const b = document.createElement('span'); b.textContent = String(v.name || '익명').slice(0,20);
         const c = document.createElement('span'); c.className = 's'; c.textContent = fmt(v.score);
         li.append(a,b,c); ol.appendChild(li);
       });
-      $('rankStatus').textContent = i ? '오늘 ' + DAY.slice(5).replace('-','월 ') + '일 기준 · 매일 자정에 새로 시작' : '아직 오늘 기록이 없어요. 첫 1등이 되어 보세요!';
+      const mine = saved.submitted || 0;
+      if (!myRank && mine > 0 && uid) myRank = (await countAbove(mine)) + 1;
+      const total = i < TOP_N ? i : await countAll();
+      if (myRank){
+        $('myRank').textContent = myRank + '위';
+        if (!saved.bestRank || myRank < saved.bestRank){ saved.bestRank = myRank; saved.bestRankDay = DAY; save(); }
+        showBestRank();
+        const me = ol.querySelector('li.me'); if (me) me.scrollIntoView({block:'nearest'});
+      } else $('myRank').textContent = mine > 0 ? '-' : '기록 없음';
+      const day = DAY.slice(5).replace('-','월 ') + '일';
+      $('rankStatus').textContent = i
+        ? '오늘 ' + day + ' 기준' + (total ? ' · ' + fmt(total) + '명 참여' : '') + ' · 매일 자정에 새로 시작'
+        : '아직 오늘 기록이 없어요. 첫 1등이 되어 보세요!';
     }catch(e){ $('rankStatus').textContent = '랭킹을 불러오지 못했어요.'; }
   }
 
