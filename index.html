@@ -165,7 +165,14 @@ const firebaseConfig = {
   ];
   const POINTS = [0,3,6,10,15,21,28,36,45,55];
   const KING_BONUS = 100;
-  const W = 360, H = 560, DANGER = 96, DROP_Y = 46, G = 1400, E = 0.15;
+  const W = 360, H = 560, DANGER = 96, DROP_Y = 46, G = 1400;
+  // ===== 물리 손맛 조절 =====
+  const E = 0.32;          // 서로 부딪힐 때 튕김 (예전 0.15)
+  const WALL_E = 0.38;     // 벽 튕김 (예전 0.2)
+  const FLOOR_E = 0.3;     // 바닥 튕김 (예전 0.15)
+  const BOUNCE_MIN = 70;   // 이보다 느리게 닿으면 안 튕김 (쌓인 게 떨리지 않게)
+  const MU = 0.28;         // 맞닿은 면 마찰 → 회전이 서로 옮겨 감
+  const SPIN_KEEP = 0.9993; // 회전 유지율 (1에 가까울수록 오래 돎)
 
   // ---------- 그림 (반지름 100 기준으로 그림) ----------
   function circle(c,r){ c.beginPath(); c.arc(0,0,r,0,Math.PI*2); }
@@ -377,7 +384,7 @@ const firebaseConfig = {
     const SUB = 8, h = dt / SUB;
     for (let s = 0; s < SUB; s++){
       const add = [];
-      for (const b of bodies){ b.vy += G*h; b.x += b.vx*h; b.y += b.vy*h; b.a += b.vx*h/b.r; b.vx *= 0.9995; b.vy *= 0.9995; }
+      for (const b of bodies){ if (b.w === undefined) b.w = 0; b.vy += G*h; b.x += b.vx*h; b.y += b.vy*h; b.a += b.w*h; b.w *= SPIN_KEEP; b.vx *= 0.9995; b.vy *= 0.9995; }
       for (let i = 0; i < bodies.length; i++){
         const a = bodies[i]; if (a.dead) continue;
         for (let j = i+1; j < bodies.length; j++){
@@ -390,7 +397,7 @@ const firebaseConfig = {
             if (a.lv === LEVELS.length - 1){ score += KING_BONUS; pops.push({x:mx,y:my,r:a.r*1.4,t:0,king:true}); }
             else {
               const lv = a.lv + 1;
-              add.push({id:idSeq++, x:mx, y:my, vx:(a.vx+b.vx)/2, vy:(a.vy+b.vy)/2 - 60, r:LEVELS[lv].r, lv, a:0, t:0.3, grow:0});
+              add.push({id:idSeq++, x:mx, y:my, vx:(a.vx+b.vx)/2, vy:(a.vy+b.vy)/2 - 60, w:((a.w||0)+(b.w||0))/2, r:LEVELS[lv].r, lv, a:0, t:0.3, grow:0});
               score += POINTS[lv]; pops.push({x:mx,y:my,r:LEVELS[lv].r,t:0});
               if (lv >= 7 && navigator.vibrate) navigator.vibrate(lv === 9 ? [30,40,60] : 20);
               if (lv === 9) showToast('세종대왕 탄생!');
@@ -403,18 +410,31 @@ const firebaseConfig = {
           a.x -= nx*pen*mb*inv; a.y -= ny*pen*mb*inv; b.x += nx*pen*ma*inv; b.y += ny*pen*ma*inv;
           const rvx = b.vx - a.vx, rvy = b.vy - a.vy, vn = rvx*nx + rvy*ny;
           if (vn < 0){
-            const k = 1/ma + 1/mb, jn = -(1+E)*vn/k;
+            const e = -vn > BOUNCE_MIN ? E : 0;
+            const k = 1/ma + 1/mb, jn = -(1+e)*vn/k;
             a.vx -= jn*nx/ma; a.vy -= jn*ny/ma; b.vx += jn*nx/mb; b.vy += jn*ny/mb;
-            const tx = -ny, ty = nx, vt = rvx*tx + rvy*ty, jt = -vt*0.08/k;
+            // 맞닿은 면의 미끄러짐(회전 포함)을 마찰로 줄이면서 회전을 주고받음
+            const tx = -ny, ty = nx;
+            const vt = rvx*tx + rvy*ty - (a.w*a.r + b.w*b.r);
+            const kt = 3/ma + 3/mb;
+            let jt = -vt/kt; const lim = MU*jn; if (jt > lim) jt = lim; else if (jt < -lim) jt = -lim;
             a.vx -= jt*tx/ma; a.vy -= jt*ty/ma; b.vx += jt*tx/mb; b.vy += jt*ty/mb;
+            if (-vn > 30){ a.w -= 2*jt/(ma*a.r); b.w -= 2*jt/(mb*b.r); } // 세게 부딪힐 때만 회전을 주고받음
           }
         }
       }
       for (const b of bodies){
         if (b.dead) continue;
-        if (b.x - b.r < 0){ b.x = b.r; if (b.vx < 0) b.vx *= -0.2; }
-        if (b.x + b.r > W){ b.x = W - b.r; if (b.vx > 0) b.vx *= -0.2; }
-        if (b.y + b.r > H){ b.y = H - b.r; if (b.vy > 0) b.vy *= -0.15; b.vx *= 0.985; }
+        if (b.x - b.r < 0){ b.x = b.r; if (b.vx < 0) b.vx *= -b.vx > BOUNCE_MIN ? -WALL_E : 0; }
+        if (b.x + b.r > W){ b.x = W - b.r; if (b.vx > 0) b.vx *= b.vx > BOUNCE_MIN ? -WALL_E : 0; }
+        // 거의 멈춘 것은 제자리에서 계속 돌지 않게 회전을 빨리 멈춤
+        if (Math.abs(b.vx) < 25 && Math.abs(b.vy) < 60){ b.w *= 0.9; if (Math.abs(b.w) < 0.05) b.w = 0; }
+        if (b.y + b.r > H){
+          b.y = H - b.r; if (b.vy > 0) b.vy *= b.vy > BOUNCE_MIN ? -FLOOR_E : 0;
+          // 바닥에서 굴러가기: 미끄러짐을 줄여 회전과 이동을 맞춤
+          const slip = b.vx - b.w*b.r, f = 0.25;
+          b.vx -= slip*f/3; b.w += 2*slip*f/(3*b.r); b.vx *= 0.997;
+        }
       }
       if (add.length || bodies.some(b => b.dead)) bodies = bodies.filter(b => !b.dead).concat(add);
     }
