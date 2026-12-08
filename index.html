@@ -64,6 +64,8 @@ ol.rank{margin-top:10px}
 .mybox div{flex:1;background:var(--mine);border-radius:10px;padding:8px 6px;line-height:1.2}
 .mybox b{display:block;font-family:"Black Han Sans",sans-serif;font-weight:400;font-size:22px;font-variant-numeric:tabular-nums}
 .mybox span{font-size:11px;color:var(--muted)}
+.mybox em{display:block;font-style:normal;font-size:12px;color:var(--ink);margin-top:2px}
+.mybox em:empty{display:none}
 ol.rank li{display:grid;grid-template-columns:26px 1fr auto;gap:6px;padding:6px 8px;border-radius:6px;align-items:baseline}
 ol.rank li:nth-child(odd){background:color-mix(in srgb,var(--line) 35%,transparent)}
 ol.rank li.me{background:var(--mine)}
@@ -110,7 +112,7 @@ ol.rank .s{font-variant-numeric:tabular-nums}
     </div>
     <ol class="rank" id="rankList"></ol>
     <div class="mybox">
-      <div><b id="myRank">-</b><span id="myRankLabel">오늘 내 순위</span></div>
+      <div><b id="myRank">-</b><span id="myRankLabel">오늘 내 순위</span><em id="myTotal"></em></div>
       <div><b id="bestRank">-</b><span id="bestRankLabel">오늘 랭킹 최고 등수</span></div>
     </div>
     <p id="rankStatus"></p>
@@ -514,6 +516,29 @@ const firebaseConfig = {
   function boardCol(){ return board === 'all' ? allCol() : todayCol(); }
 
   const TOP_N = 30;
+  const ALL_START = '2026-12-08';   // 역대 랭킹에 합칠 첫 날짜
+  function daysSinceStart(){
+    const out = []; let d = new Date(ALL_START + 'T00:00:00Z');
+    const end = new Date(DAY + 'T00:00:00Z');
+    while (d <= end && out.length < 120){ out.push(d.toISOString().slice(0,10)); d = new Date(d.getTime() + 864e5); }
+    return out;
+  }
+  // 역대 랭킹 = 역대 기록 + 시작일부터 오늘까지의 날짜별 기록을 합쳐 사람마다 최고 점수
+  async function loadAllMerged(){
+    const best = new Map();
+    const add = (id, v, prefer) => {
+      if (!v || typeof v.score !== 'number' || v.score <= 0) return;
+      const cur = best.get(id);
+      if (!cur || v.score > cur.score || (prefer && v.score === cur.score)) best.set(id, {score: v.score, name: v.name});
+      else if (prefer && cur) cur.name = v.name || cur.name;
+    };
+    const jobs = [allCol().orderBy('score','desc').limit(200).get().then(sn => sn.forEach(d => add(d.id, d.data(), true)))];
+    for (const day of daysSinceStart())
+      jobs.push(fs.collection('sj_days').doc(day).collection('scores').orderBy('score','desc').limit(200).get()
+        .then(sn => sn.forEach(d => add(d.id, d.data(), false))).catch(() => {}));
+    await Promise.all(jobs);
+    return [...best.entries()].map(([id, v]) => ({id, ...v})).sort((a,b) => b.score - a.score);
+  }
   function showBestRank(){
     if (board === 'all'){
       $('bestRank').textContent = saved.bestAllRank ? saved.bestAllRank + '위' : '-';
@@ -532,7 +557,7 @@ const firebaseConfig = {
   async function countAll(){
     const q = boardCol();
     try{ if (typeof q.count === 'function'){ const r = await q.count().get(); return r.data().count; } }catch(e){}
-    return null;
+    try{ const sn = await q.get(); return sn.size; }catch(e){ return null; }
   }
 
   async function loadRank(){
@@ -540,7 +565,7 @@ const firebaseConfig = {
     const isAll = board === 'all';
     document.querySelectorAll('.rtabs button').forEach(b => b.setAttribute('aria-selected', String(b.dataset.board === board)));
     $('myRankLabel').textContent = isAll ? '역대 내 순위' : '오늘 내 순위';
-    $('myRank').textContent = '-'; showBestRank();
+    $('myRank').textContent = '-'; $('myTotal').textContent = ''; showBestRank();
     if (!$('over').dataset.gameover){
       $('overTitle').textContent = isAll ? '역대 랭킹' : '오늘의 랭킹';
       $('finalScore').textContent = fmt((isAll ? saved.allBest : saved.todayBest) || 0);
@@ -551,10 +576,19 @@ const firebaseConfig = {
     try{
       await submitBest(); await submitAll();
       const myId = board;
-      const snap = await boardCol().orderBy('score','desc').limit(TOP_N).get();
+      let rows, mergedTotal = 0, mergedRank = 0;
+      if (isAll){
+        const merged = await loadAllMerged();
+        mergedTotal = merged.length;
+        mergedRank = merged.findIndex(r => r.id === uid) + 1;
+        rows = merged.slice(0, TOP_N).map(r => ({id: r.id, data: () => r}));
+      } else {
+        const snap = await boardCol().orderBy('score','desc').limit(TOP_N).get();
+        rows = snap.docs;
+      }
       if (myId !== board) return;
       let i = 0, myRank = 0;
-      snap.forEach(d => {
+      rows.forEach(d => {
         const v = d.data(); if (typeof v.score !== 'number') return;
         i++;
         const li = document.createElement('li'); if (d.id === uid){ li.className = 'me'; myRank = i; }
@@ -563,9 +597,10 @@ const firebaseConfig = {
         const c = document.createElement('span'); c.className = 's'; c.textContent = fmt(v.score);
         li.append(a,b,c); ol.appendChild(li);
       });
-      const mine = (isAll ? saved.submittedAll : saved.submitted) || 0;
-      if (!myRank && mine > 0 && uid) myRank = (await countAbove(mine)) + 1;
-      const total = i < TOP_N ? i : await countAll();
+      const mine = (isAll ? (saved.allBest || saved.submittedAll) : saved.submitted) || 0;
+      if (!myRank && isAll && mergedRank) myRank = mergedRank;
+      if (!myRank && !isAll && mine > 0 && uid) myRank = (await countAbove(mine)) + 1;
+      const total = isAll ? mergedTotal : (i < TOP_N ? i : await countAll());
       if (myRank){
         $('myRank').textContent = myRank + '위';
         if (isAll){ if (!saved.bestAllRank || myRank < saved.bestAllRank){ saved.bestAllRank = myRank; save(); } }
@@ -573,9 +608,10 @@ const firebaseConfig = {
         showBestRank();
         const me = ol.querySelector('li.me'); if (me) me.scrollIntoView({block:'nearest'});
       } else $('myRank').textContent = mine > 0 ? '-' : '기록 없음';
+      if (total) $('myTotal').textContent = '전체 ' + fmt(total) + '명 중';
       const day = DAY.slice(5).replace('-','월 ') + '일';
       $('rankStatus').textContent = !i ? (isAll ? '아직 기록이 없어요.' : '아직 오늘 기록이 없어요. 첫 1등이 되어 보세요!')
-        : isAll ? '지금까지 각자 최고 점수 기준' + (total ? ' · ' + fmt(total) + '명 참여' : '')
+        : isAll ? '12월 8일부터 각자 최고 점수 기준' + (total ? ' · ' + fmt(total) + '명 참여' : '')
         : '오늘 ' + day + ' 기준' + (total ? ' · ' + fmt(total) + '명 참여' : '') + ' · 매일 자정에 새로 시작';
     }catch(e){ $('rankStatus').textContent = '랭킹을 불러오지 못했어요.'; }
   }
