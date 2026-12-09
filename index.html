@@ -536,29 +536,83 @@ const firebaseConfig = {
   function boardCol(){ return board === 'all' ? allCol() : todayCol(); }
 
   const TOP_N = 30;
+  const CACHE_MS = 2 * 60 * 1000;   // 같은 랭킹은 2분 동안 다시 불러오지 않음 (읽기 사용량 절약)
   const ALL_START = '2026-12-08';   // 역대 랭킹에 합칠 첫 날짜
-  function daysSinceStart(){
+  const rankCache = {};
+
+  // 개수 세기는 '카운트' 기능으로 (1000명당 읽기 1번만 사용)
+  let countApi = null;
+  async function getCountApi(){
+    if (countApi) return countApi;
+    const V = '10.12.2', base = 'https://www.gstatic.com/firebasejs/' + V + '/';
+    const [appM, fsM] = await Promise.all([import(base + 'firebase-app.js'), import(base + 'firebase-firestore.js')]);
+    const app = appM.initializeApp(firebaseConfig, 'counter');
+    const db = fsM.getFirestore(app);
+    countApi = async (path, minScore) => {
+      let q = fsM.collection(db, ...path);
+      if (minScore !== undefined) q = fsM.query(q, fsM.where('score', '>', minScore));
+      const r = await fsM.getCountFromServer(q); return r.data().count;
+    };
+    return countApi;
+  }
+  async function safeCount(path, minScore){
+    try{ const c = await getCountApi(); return await c(path, minScore); }catch(e){ return null; }
+  }
+  const todayPath = () => ['sj_days', DAY, 'scores'];
+
+  // 지난 날짜 기록은 바뀌지 않으니 기기에 한 번만 받아 둠
+  function pastDays(){
     const out = []; let d = new Date(ALL_START + 'T00:00:00Z');
     const end = new Date(DAY + 'T00:00:00Z');
-    while (d <= end && out.length < 120){ out.push(d.toISOString().slice(0,10)); d = new Date(d.getTime() + 864e5); }
+    while (d < end && out.length < 60){ out.push(d.toISOString().slice(0,10)); d = new Date(d.getTime() + 864e5); }
     return out;
   }
-  // 역대 랭킹 = 역대 기록 + 시작일부터 오늘까지의 날짜별 기록을 합쳐 사람마다 최고 점수
-  async function loadAllMerged(){
+  async function pastBest(){
+    let store = {}; try{ store = JSON.parse(localStorage.getItem('sejong-merge:past') || '{}') || {}; }catch(e){}
+    const need = pastDays().filter(d => !store[d]);
+    await Promise.all(need.map(day => fs.collection('sj_days').doc(day).collection('scores').orderBy('score','desc').limit(100).get()
+      .then(sn => { store[day] = sn.docs.map(d => [d.id, d.data().score, String(d.data().name || '').slice(0,20)]); })
+      .catch(() => {})));
+    if (need.length){ try{ localStorage.setItem('sejong-merge:past', JSON.stringify(store)); }catch(e){} }
     const best = new Map();
-    const add = (id, v, prefer) => {
-      if (!v || typeof v.score !== 'number' || v.score <= 0) return;
-      const cur = best.get(id);
-      if (!cur || v.score > cur.score || (prefer && v.score === cur.score)) best.set(id, {score: v.score, name: v.name});
-      else if (prefer && cur) cur.name = v.name || cur.name;
-    };
-    const jobs = [allCol().orderBy('score','desc').limit(200).get().then(sn => sn.forEach(d => add(d.id, d.data(), true)))];
-    for (const day of daysSinceStart())
-      jobs.push(fs.collection('sj_days').doc(day).collection('scores').orderBy('score','desc').limit(200).get()
-        .then(sn => sn.forEach(d => add(d.id, d.data(), false))).catch(() => {}));
-    await Promise.all(jobs);
-    return [...best.entries()].map(([id, v]) => ({id, ...v})).sort((a,b) => b.score - a.score);
+    for (const day of pastDays()) for (const [id, sc, name] of (store[day] || []))
+      if (typeof sc === 'number' && (!best.has(id) || sc > best.get(id).score)) best.set(id, {score: sc, name});
+    return best;
   }
+
+  async function fetchBoard(isAll){
+    const key = isAll ? 'all' : 'today:' + DAY;
+    const c = rankCache[key];
+    if (c && Date.now() - c.at < CACHE_MS) return c;
+    const mine = (isAll ? (saved.allBest || saved.submittedAll) : saved.submitted) || 0;
+    let rows, total = null, myRank = 0;
+    if (!isAll){
+      const snap = await todayCol().orderBy('score','desc').limit(TOP_N).get();
+      rows = snap.docs.map(d => ({id: d.id, ...d.data()}));
+      myRank = rows.findIndex(r => r.id === uid) + 1;
+      total = rows.length < TOP_N ? rows.length : await safeCount(todayPath());
+      if (!myRank && mine > 0){ const above = await safeCount(todayPath(), mine); if (above !== null) myRank = above + 1; }
+    } else {
+      const [snap, past] = await Promise.all([allCol().orderBy('score','desc').limit(TOP_N).get(), pastBest()]);
+      const top = snap.docs.map(d => ({id: d.id, ...d.data()}));
+      const cut = top.length >= TOP_N ? top[top.length - 1].score : 0;
+      const inTop = new Set(top.map(r => r.id));
+      // 역대 기록에 아직 없는 예전 참가자 (지난 날짜 기록만 있는 사람)
+      const extra = [];
+      for (const [id, v] of past) if (!inTop.has(id) && v.score > cut) extra.push({id, ...v});
+      rows = top.concat(extra).sort((a,b) => b.score - a.score).slice(0, TOP_N);
+      myRank = rows.findIndex(r => r.id === uid) + 1;
+      const allCount = top.length < TOP_N ? top.length : await safeCount(['sj_all']);
+      if (allCount !== null) total = allCount + extra.length;
+      if (!myRank && mine > 0){
+        const above = await safeCount(['sj_all'], mine);
+        if (above !== null) myRank = above + 1 + extra.filter(r => r.score > mine).length;
+      }
+    }
+    const res = {at: Date.now(), rows, total, myRank};
+    rankCache[key] = res; return res;
+  }
+
   function showBestRank(){
     if (board === 'all'){
       $('bestRank').textContent = saved.bestAllRank ? saved.bestAllRank + '위' : '-';
@@ -567,17 +621,6 @@ const firebaseConfig = {
     $('bestRank').textContent = saved.bestRank ? saved.bestRank + '위' : '-';
     $('bestRankLabel').textContent = saved.bestRank && saved.bestRankDay
       ? '오늘 랭킹 최고 등수 (' + saved.bestRankDay.slice(5).replace('-','/') + ')' : '오늘 랭킹 최고 등수';
-  }
-  // 나보다 점수 높은 사람 수 세기 (가능하면 개수만 받아서 사용량 절약)
-  async function countAbove(sc){
-    const q = boardCol().where('score','>',sc);
-    try{ if (typeof q.count === 'function'){ const r = await q.count().get(); return r.data().count; } }catch(e){}
-    const snap = await q.get(); return snap.size;
-  }
-  async function countAll(){
-    const q = boardCol();
-    try{ if (typeof q.count === 'function'){ const r = await q.count().get(); return r.data().count; } }catch(e){}
-    try{ const sn = await q.get(); return sn.size; }catch(e){ return null; }
   }
 
   async function loadRank(){
@@ -594,46 +637,32 @@ const firebaseConfig = {
     if (!fs){ $('rankStatus').textContent = '랭킹 서버에 연결할 수 없어요.'; return; }
     $('rankStatus').textContent = '랭킹 불러오는 중…';
     try{
-      await submitBest(); await submitAll();
+      const changed = await submitBest() | await submitAll();
+      if (changed){ delete rankCache['all']; delete rankCache['today:' + DAY]; }
       const myId = board;
-      let rows, mergedTotal = 0, mergedRank = 0;
-      if (isAll){
-        const merged = await loadAllMerged();
-        mergedTotal = merged.length;
-        mergedRank = merged.findIndex(r => r.id === uid) + 1;
-        rows = merged.slice(0, TOP_N).map(r => ({id: r.id, data: () => r}));
-      } else {
-        const snap = await boardCol().orderBy('score','desc').limit(TOP_N).get();
-        rows = snap.docs;
-      }
+      const {rows, total, myRank} = await fetchBoard(isAll);
       if (myId !== board) return;
-      let i = 0, myRank = 0;
-      rows.forEach(d => {
-        const v = d.data(); if (typeof v.score !== 'number') return;
-        i++;
-        const li = document.createElement('li'); if (d.id === uid){ li.className = 'me'; myRank = i; }
-        const a = document.createElement('span'); a.className = 'r'; a.textContent = i;
+      rows.forEach((v, idx) => {
+        const li = document.createElement('li'); if (v.id === uid) li.className = 'me';
+        const a = document.createElement('span'); a.className = 'r'; a.textContent = idx + 1;
         const b = document.createElement('span'); b.textContent = String(v.name || '익명').slice(0,20);
         const c = document.createElement('span'); c.className = 's'; c.textContent = fmt(v.score);
         li.append(a,b,c); ol.appendChild(li);
       });
       const mine = (isAll ? (saved.allBest || saved.submittedAll) : saved.submitted) || 0;
-      if (!myRank && isAll && mergedRank) myRank = mergedRank;
-      if (!myRank && !isAll && mine > 0 && uid) myRank = (await countAbove(mine)) + 1;
-      const total = isAll ? mergedTotal : (i < TOP_N ? i : await countAll());
       if (myRank){
         $('myRank').textContent = myRank + '위';
         if (isAll){ if (!saved.bestAllRank || myRank < saved.bestAllRank){ saved.bestAllRank = myRank; save(); } }
         else if (!saved.bestRank || myRank < saved.bestRank){ saved.bestRank = myRank; saved.bestRankDay = DAY; save(); }
         showBestRank();
         const me = ol.querySelector('li.me'); if (me) me.scrollIntoView({block:'nearest'});
-      } else $('myRank').textContent = mine > 0 ? '-' : '기록 없음';
+      } else $('myRank').textContent = mine > 0 ? TOP_N + '위 밖' : '기록 없음';
       if (total) $('myTotal').textContent = '전체 ' + fmt(total) + '명 중';
       const day = DAY.slice(5).replace('-','월 ') + '일';
-      $('rankStatus').textContent = !i ? (isAll ? '아직 기록이 없어요.' : '아직 오늘 기록이 없어요. 첫 1등이 되어 보세요!')
+      $('rankStatus').textContent = !rows.length ? (isAll ? '아직 기록이 없어요.' : '아직 오늘 기록이 없어요. 첫 1등이 되어 보세요!')
         : isAll ? '12월 8일부터 각자 최고 점수 기준' + (total ? ' · ' + fmt(total) + '명 참여' : '')
         : '오늘 ' + day + ' 기준' + (total ? ' · ' + fmt(total) + '명 참여' : '') + ' · 매일 자정에 새로 시작';
-    }catch(e){ $('rankStatus').textContent = '랭킹을 불러오지 못했어요.'; }
+    }catch(e){ $('rankStatus').textContent = '랭킹을 잠시 불러올 수 없어요. 조금 뒤에 다시 열어 주세요.'; }
   }
 
   async function submitAll(){
@@ -641,16 +670,18 @@ const firebaseConfig = {
     if (!fs || !uid || sc <= (saved.submittedAll || 0)) return;
     try{
       await allCol().doc(uid).set({ score: sc, name: saved.name, at: firebase.firestore.FieldValue.serverTimestamp() });
-      saved.submittedAll = sc; save();
+      saved.submittedAll = sc; save(); return 1;
     }catch(e){}
+    return 0;
   }
   async function submitBest(){
     const sc = saved.todayBest || 0;
     if (!fs || !uid || sc <= (saved.submitted || 0)) return;
     try{
       await todayCol().doc(uid).set({ score: sc, name: saved.name, at: firebase.firestore.FieldValue.serverTimestamp() });
-      saved.submitted = sc; save();
+      saved.submitted = sc; save(); return 1;
     }catch(e){ /* 다른 기기에서 더 높은 기록이 있으면 거절돼요 */ }
+    return 0;
   }
 
   async function gameOver(){
